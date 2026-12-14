@@ -22,8 +22,12 @@ import io
 import contextlib
 
 # Global settings and paths
+VERSION = "2.3"                              # ADDED: stamped into written .svg files
 debug = False
 USE_IUPAC = True
+USE_COLUMN_RULE = True                       # ADDED (v2.3): duplicate test by the column statistic
+SEED_SORT = "excess"                         # ADDED (v2.3): "excess" or "signal" (v2.2 behaviour)
+LAST_COUNT_THRESHOLD = "auto"                # ADDED (v2.3): resolved count threshold, for the stamp
 _PKG_DIR = os.path.dirname(os.path.abspath(__file__))  # Installed package folder (holds bin/ and data/)
 LOCALMAX_PATH = os.path.join(_PKG_DIR, "bin", "localmax-motif")           # Path to localmax-motif (local max kmer counter and motif generator)
 EXTENDER_PATH = os.path.join(_PKG_DIR, "bin", "seedextender")             # Path to seedextender (program to extend seeds beyond what can be counted in memory)
@@ -244,7 +248,38 @@ def generate_logo_from_pfm(pfm_file: str, output_file: str = None, title: str = 
             output_file = pfm_file + '.svg'
     
     svg_logo(pfm_file, output_file, title)
+    stamp_svg(output_file, pfm_file)              # ADDED (v2.3): version, date and settings in the file
     return f"SVG logo generated: {output_file}"
+
+
+def stamp_svg(svg_file: str, pfm_file: str = ""):
+    """ADDED (v2.3): write a provenance comment into an .svg: pipeline version, UTC date and the settings that
+    decide which motifs are kept. XML comments are ignored by renderers, so the figure is unchanged."""
+    import datetime
+    try:
+        txt = open(svg_file).read()
+    except OSError:
+        return
+    body = ("autoseed %s, written %sZ\n"
+            "     source %s\n"
+            "     seed_sort=%s count_threshold=%s similarity: %s\n"
+            "     IUPAC=%s multinomial seeds from localmax-motif / seedextender"
+            % (VERSION, datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+               os.path.basename(pfm_file) or "n/a", SEED_SORT, LAST_COUNT_THRESHOLD,
+               ("columns z>=4.0 shift>=0.25 cols>=1" if USE_COLUMN_RULE else "gapped cosine cutoff"),
+               USE_IUPAC)).replace("--", "- -")
+    comment = "<!-- " + body + " -->\n"
+    i, low = 0, txt.lower()
+    if low.startswith("<?xml"):
+        i = txt.index("?>") + 2
+        i += 1 if txt[i:i + 1] == "\n" else 0
+    j = low.find("<!doctype", i)
+    if j != -1:
+        i = txt.index(">", j) + 1
+        i += 1 if txt[i:i + 1] == "\n" else 0
+    with open(svg_file, "w") as f:
+        f.write(txt[:i] + comment + txt[i:])
+
     
 def parse_localmax_output(output: str) -> List[LocalMaxResult]:
     results = []
@@ -434,9 +469,19 @@ def parse_motif_output(output: str) -> str:
     return ""
    
 def run_localmax_kmer(bg_file: str, signal_file: str, min_len: int, max_len: int,
-                      count_threshold: int, length_cutoff: float, top_n: int) -> List[LocalMaxResult]:
+                      count_threshold: int, length_cutoff: float, top_n: int,
+                      seed_sort: str = SEED_SORT) -> List[LocalMaxResult]:
     cmd = [LOCALMAX_PATH, bg_file, signal_file, str(min_len), str(max_len), str(count_threshold), str(length_cutoff)]
-    full_cmd = f"{' '.join(cmd)} | grep Localmax | sort -n -r -k5 | head -n {top_n}"
+    if seed_sort == "excess":
+        # CHANGED (v2.3): rank the top_n seeds by excess (signal - lambda x background, field 5 - L x field 4)
+        # instead of by raw signal count. Ranking by count lets abundant low-enrichment k-mers fill the list:
+        # on ATAC peaks GATA's best k-mer is rank 31 by excess but far down by count, so it never became a seed.
+        lam = read_ratio(bg_file, signal_file)
+        full_cmd = (f"{' '.join(cmd)} | grep Localmax | "
+                    f"awk -v L={lam:.6f} '{{print $0\"\\t\"($5 - L*$4)}}' | sort -n -r -k11 | "
+                    f"head -n {top_n} | cut -f1-10")
+    else:
+        full_cmd = f"{' '.join(cmd)} | grep Localmax | sort -n -r -k5 | head -n {top_n}"
     if debug: print(f"\nRunning command: {full_cmd}")
     result = subprocess.run(full_cmd, shell=True, capture_output=True, text=True)
     with open("short_seeds_filtered.tmp", 'w') as f:
@@ -1022,18 +1067,24 @@ def validate_arguments(filtered_args: List[str]) -> bool:
 
 def extract_parameters(filtered_args: List[str]) -> dict:
     """Extract and return parameters from filtered arguments"""
-    return {
+    global LAST_COUNT_THRESHOLD
+    out = {
         'bg_file': filtered_args[0],
         'signal_file': filtered_args[1],
         'min_len': int(filtered_args[2]),
         'max_len': int(filtered_args[3]),
         'top_n': int(filtered_args[4]),
         'max_extension': int(filtered_args[5]),
-        'count_threshold': int(filtered_args[6]) if len(filtered_args) > 6 else 100,
+        'count_threshold': (auto_count_threshold(filtered_args[1])
+                            if len(filtered_args) > 6 and str(filtered_args[6]).lower() == "auto"
+                            else int(filtered_args[6]) if len(filtered_args) > 6
+                            else auto_count_threshold(filtered_args[1])),   # CHANGED (v2.3): scaled by default
         'length_cutoff': float(filtered_args[7]) if len(filtered_args) > 7 else 0.35,
         'multinomial': int(filtered_args[8]) if len(filtered_args) > 8 else 1,
         'similarity_cutoff': float(filtered_args[9]) if len(filtered_args) > 9 else 0.20
     }
+    LAST_COUNT_THRESHOLD = out['count_threshold']
+    return out
 
 def setup_existing_motifs() -> List[str]:
     """Setup existing motifs if in newonly mode"""
@@ -1193,6 +1244,79 @@ def extract_pwm_matrix(motif_output: str) -> List[List[str]]:
     return pwm_matrix
     
     
+def read_ratio(bg_file: str, signal_file: str) -> float:
+    """ADDED (v2.3): signal / background sequence scale, used to turn counts into excess."""
+    try:
+        nb = sum(1 for line in open(bg_file) if line.strip() and not line.startswith(">"))
+        ns = sum(1 for line in open(signal_file) if line.strip() and not line.startswith(">"))
+        return (ns / nb) if nb else 1.0
+    except OSError:
+        return 1.0
+
+
+def auto_count_threshold(signal_file: str, per_bp: float = 40000.0, lo: int = 5, hi: int = 100) -> int:
+    """ADDED (v2.3): minimum k-mer count scaled to the size of the signal set (one per 40 kb, 5..100).
+    A fixed threshold discards real motifs in small sets: in 1000 sequences of 200 bp a motif present in a
+    third of them has about 35 exact k-mer matches, below the old default of 100."""
+    try:
+        bp = os.path.getsize(signal_file)
+    except OSError:
+        return hi
+    return int(max(lo, min(hi, round(bp / per_bp))))
+
+
+def read_pfm_matrix(path: str):
+    """ADDED (v2.3): 4 x width count matrix (rows A, C, G, T) from a .pfm file."""
+    rows = []
+    for line in open(path):
+        parts = line.replace("[", " ").replace("]", " ").split()
+        vals = [p for p in parts if p.replace(".", "", 1).replace("-", "", 1).isdigit()]
+        if len(vals) >= 2:
+            rows.append([float(v) for v in vals])
+        if len(rows) == 4:
+            break
+    w = min(len(r) for r in rows) if rows else 0
+    return np.array([r[:w] for r in rows], dtype=float) if len(rows) == 4 else None
+
+
+def columns_differ(pwm1: str, pwm2: str, z_cut: float = 4.0, shift_cut: float = 0.25,
+                   min_columns: int = 1, min_overlap: int = 4) -> bool:
+    """ADDED (v2.3): do two motifs differ beyond sampling noise? The matrices are aligned (every offset and
+    both strands, best sum of per-column agreement), then each aligned column is tested for a base-frequency
+    difference that is both larger than its own sampling error and large enough to matter:
+
+        z_j     = max_b |f1_jb - f2_jb| / sd,  sd = sqrt(f(1-f) (1/N1 + 1/N2)),  f pooled, N the column counts
+        shift_j = max_b |f1_jb - f2_jb|
+
+    They differ when at least min_columns columns have z_j >= z_cut and shift_j >= shift_cut. Unlike a
+    correlation cutoff this separates motifs that differ at a few bases (ETS class I from class II) while
+    merging replicates of the same motif, whatever the sequencing depth."""
+    a, b = read_pfm_matrix(pwm1), read_pfm_matrix(pwm2)
+    if a is None or b is None:
+        return True
+    best = None
+    for strand in (1, -1):
+        bb = b[::-1, ::-1] if strand < 0 else b
+        for off in range(-bb.shape[1] + min_overlap, a.shape[1] - min_overlap + 1):
+            lo, hi = max(0, off), min(a.shape[1], off + bb.shape[1])
+            if hi - lo < min_overlap:
+                continue
+            A, B = a[:, lo:hi], bb[:, lo - off:hi - off]
+            fa = A / np.maximum(A.sum(0), 1e-9)
+            fb = B / np.maximum(B.sum(0), 1e-9)
+            agree = float((fa * fb).sum())
+            if best is None or agree > best[0]:
+                best = (agree, A, B)
+    if best is None:
+        return True
+    _, A, B = best
+    n1, n2 = np.maximum(A.sum(0), 1e-9), np.maximum(B.sum(0), 1e-9)
+    f1, f2, f = A / n1, B / n2, (A + B) / (n1 + n2)
+    sd = np.sqrt(np.maximum(f * (1 - f), 1e-12) * (1.0 / n1 + 1.0 / n2))
+    d = np.abs(f1 - f2)
+    return int((((d / sd).max(0) >= z_cut) & (d.max(0) >= shift_cut)).sum()) >= min_columns
+
+
 def is_motif_similar(output_filename: str, accepted_pwms: List[str], similarity_cutoff: float) -> bool:
     """Check if motif is similar to any existing motifs"""
     if not accepted_pwms:
@@ -1204,6 +1328,12 @@ def is_motif_similar(output_filename: str, accepted_pwms: List[str], similarity_
         similarity = check_motif_similarity(prev_pwm, output_filename)
         if debug:
             print(f"Comparing {output_filename} with {prev_pwm}: similarity = {similarity}")
+        if USE_COLUMN_RULE:                       # CHANGED (v2.3): keep motifs that differ at a few bases
+            if not columns_differ(prev_pwm, output_filename):
+                if debug:
+                    print(f"Rejecting motif - not distinguishable from {prev_pwm} by the column statistic")
+                return True
+            continue
         if similarity > similarity_cutoff:
             if debug:
                 print(f"Rejecting motif - similarity {similarity:.3f} to {prev_pwm}")

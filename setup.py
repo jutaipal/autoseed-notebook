@@ -33,18 +33,19 @@ class BuildC(Command):
         REPOS = [
             (
                 "localmax-motif",
-                "https://github.com/jutaipal/localmax-motif/archive/6a0360774efdcb584a34d37dc939dbcd23e2178c.tar.gz",
+                "https://github.com/jutaipal/localmax-motif/archive/ca45ec6af76138a2f621de60ef9e1d18c62c15e0.tar.gz",
                 "localmax-motif.c",
             ),
             (
                 "seedextender",
-                "https://github.com/jutaipal/seedextender/archive/07eb219f800c5ab872281e097b15295c62eef6be.tar.gz",
+                "https://github.com/jutaipal/seedextender/archive/244b8b3f3a3cbd32c9e42e0ae827c60e3b446ed7.tar.gz",
                 "seedextender.c",
             ),
             (
                 "motifsimilarity",
-                "https://github.com/jutaipal/motifsimilarity/archive/33fd7384f77ea785f595a1276904e4fc12cf5e61.tar.gz",
-                "motifsimilarity.c",
+                "https://github.com/jutaipal/motifsimilarity/archive/b963099bad4dc27a11ec14e158fa9a0a6ccc2466.tar.gz",
+                "motifsimilarity_v3.c",   # CHANGED (v2.3): upstream renamed the old file to
+                                          # motifsimilarity_v1_legacy.c; v3 reports both distances
             ),
             (
                 "genint-PWM",
